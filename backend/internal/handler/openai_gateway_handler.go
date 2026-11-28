@@ -1746,7 +1746,15 @@ func normalizeCodexAutomationBootstrap(body []byte) ([]byte, bool) {
 	if !mayContainCodexCallOutputCandidate(body, "automation_update") {
 		return body, false
 	}
-	return normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, false)
+	// 定时触发可以续接已有会话。完整心跳自带时间和指令，独立于历史中的工具调用。
+	body, scheduled := normalizeCodexInjectedOutputs(body, func(namespace, name, output string) (string, bool) {
+		return output, namespace == "codex_app" && name == "automation_update" && validCodexAutomationHeartbeat(output, true)
+	})
+	if scheduled && !mayContainCodexCallOutputCandidate(body, "automation_update") {
+		return body, true
+	}
+	body, bootstrap := normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, false)
+	return body, scheduled || bootstrap
 }
 
 // mayContainCodexCallOutputCandidate is a necessary condition for a bootstrap
@@ -1937,7 +1945,7 @@ func isCodexAutomationCandidate(item map[string]any) bool {
 		return false
 	}
 	output, ok := item["output"].(string)
-	return ok && (validCodexAutomationBootstrap(output) || validCodexAutomationHeartbeat(output))
+	return ok && (validCodexAutomationBootstrap(output) || validCodexAutomationHeartbeat(output, false))
 }
 
 func stringField(item map[string]any, key string) string {
@@ -2015,7 +2023,7 @@ func validCodexAutomationLastRun(value string) bool {
 	return err == nil && runAt.UnixMilli() == epochMillis
 }
 
-func validCodexAutomationHeartbeat(value string) bool {
+func validCodexAutomationHeartbeat(value string, requireInstructions bool) bool {
 	decoder := xml.NewDecoder(strings.NewReader(value))
 	var rootSeen, automationIDSeen bool
 	var childName string
@@ -2028,7 +2036,7 @@ func validCodexAutomationHeartbeat(value string) bool {
 			id := fields["automation_id"]
 			timestamp, hasTime := fields["current_time_iso"]
 			instructions, hasInstructions := fields["instructions"]
-			if hasTime != hasInstructions {
+			if hasTime != hasInstructions || (requireInstructions && !hasInstructions) {
 				return false
 			}
 			if hasTime {

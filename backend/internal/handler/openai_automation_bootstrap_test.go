@@ -4,9 +4,29 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+func TestScheduledHeartbeatWithToolHistory(t *testing.T) {
+	const heartbeat = `<heartbeat><automation_id>chatgpt</automation_id><current_time_iso>2026-11-28T14:02:29.452Z</current_time_iso><instructions>Check current offers.</instructions></heartbeat>`
+	const history = `{"type":"function_call","namespace":"mcp__codex_app","name":"automation_update","call_id":"call_setup","arguments":"{}"},{"type":"function_call_output","call_id":"call_setup","output":"created"},{"type":"web_search_call","id":"ws_1","status":"completed"}`
+	for _, previous := range []string{"", `"previous_response_id":"resp_1",`} {
+		body := []byte(`{` + previous + `"input":[` + history + `,{"type":"function_call_output","namespace":"codex_app","name":"automation_update","output":` + mustJSON(t, heartbeat) + `}]}`)
+		got := normalizeCodexWSClientInput(body)
+		require.Equal(t, "user", gjson.GetBytes(got, "input.3.role").String())
+		require.Equal(t, heartbeat, gjson.GetBytes(got, "input.3.content.0.text").String())
+		require.Equal(t, gjson.GetBytes(body, "previous_response_id").Raw, gjson.GetBytes(got, "previous_response_id").Raw)
+		for i := 0; i < 3; i++ {
+			require.JSONEq(t, gjson.GetBytes(body, "input").Array()[i].Raw, gjson.GetBytes(got, "input").Array()[i].Raw)
+		}
+		require.Equal(t, got, normalizeCodexWSClientInput(got))
+		_, _, err := service.NormalizeOpenAIToolOutputCallIDs(got)
+		require.NoError(t, err)
+		require.False(t, service.ValidateFunctionCallOutputContextBytes(got).HasFunctionCallOutputMissingCallID)
+	}
+}
 
 const automationBootstrapPrompt = "Review the project and report any important changes."
 
@@ -186,7 +206,7 @@ Read the reference index and report changes. Preserve A &amp; B and &lt;tags&gt;
 
 	for _, field := range []string{"automation_id", "current_time_iso", "instructions"} {
 		duplicate := strings.Replace(output, "</heartbeat>", "<"+field+">duplicate</"+field+"></heartbeat>", 1)
-		require.False(t, validCodexAutomationHeartbeat(duplicate), field)
+		require.False(t, validCodexAutomationHeartbeat(duplicate, false), field)
 	}
 	for _, invalid := range []string{
 		strings.Replace(output, "2026-09-09T00:33:34.775Z", "yesterday", 1),
@@ -195,11 +215,10 @@ Read the reference index and report changes. Preserve A &amp; B and &lt;tags&gt;
 		strings.Replace(output, "<instructions>", `<instructions source="other">`, 1),
 		strings.Replace(output, "<instructions>", "<instructions><nested/>", 1),
 	} {
-		require.False(t, validCodexAutomationHeartbeat(invalid))
+		require.False(t, validCodexAutomationHeartbeat(invalid, false))
 	}
 	for _, guarded := range [][]byte{
 		codexAutomationBootstrapBody(t, output, `,"call_id":"call-1"`),
-		[]byte(strings.Replace(string(body), `"model":"gpt-5"`, `"model":"gpt-5","previous_response_id":"resp-1"`, 1)),
 		[]byte(strings.Replace(string(body), `"namespace":"codex_app"`, `"namespace":"other"`, 1)),
 	} {
 		unchanged, normalized := normalizeCodexAutomationBootstrap(guarded)

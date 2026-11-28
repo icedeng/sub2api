@@ -17,7 +17,25 @@ func normalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
 	if !mayContainCodexCallOutputCandidate(body,
 		"browser_tabs", "codex_apps_open_page", "codex_apps_selected_page_part_",
 		"browser_info", "terminal_info", "goal_objective", "untrusted_context", "untrusted_content", "ide_context", "proposed_plan",
-	) || !hasUniqueJSONMembers(body) {
+	) {
+		return body, false
+	}
+	return normalizeCodexInjectedOutputs(body, codexPageContextText)
+}
+
+func codexPageContextText(namespace, name, output string) (string, bool) {
+	if namespace != "agent" || !validCodexUntrustedContext(name, output) {
+		return "", false
+	}
+	if validCodexPageContext(name, output) {
+		output = "\n" + output + "\n"
+	}
+	return "<external_" + name + ">" + output + "</external_" + name + ">", true
+}
+
+// 仅转换已识别的客户端注入项；同一请求中的真实工具调用和结果继续按原协议处理。
+func normalizeCodexInjectedOutputs(body []byte, textFor func(namespace, name, output string) (string, bool)) ([]byte, bool) {
+	if !hasUniqueJSONMembers(body) {
 		return body, false
 	}
 	var request map[string]json.RawMessage
@@ -39,7 +57,7 @@ func normalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
 			_ = json.Unmarshal(item[key], &value)
 			return value
 		}
-		if readString("type") != "function_call_output" || readString("namespace") != "agent" {
+		if readString("type") != "function_call_output" {
 			continue
 		}
 		if callID, exists := item["call_id"]; exists {
@@ -48,14 +66,13 @@ func normalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
 				continue
 			}
 		}
-		name := readString("name")
 		var output *string
-		if json.Unmarshal(item["output"], &output) != nil || output == nil || !validCodexUntrustedContext(name, *output) {
+		if json.Unmarshal(item["output"], &output) != nil || output == nil {
 			continue
 		}
-		text := "<external_" + name + ">" + *output + "</external_" + name + ">"
-		if validCodexPageContext(name, *output) {
-			text = "<external_" + name + ">\n" + *output + "\n</external_" + name + ">"
+		text, ok := textFor(readString("namespace"), readString("name"), *output)
+		if !ok {
+			continue
 		}
 		message := map[string]any{
 			"type": "message",
