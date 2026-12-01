@@ -16,3 +16,8 @@ Wayvia 修复 `a7cebecae` 解决了已有工具调用历史的会话再次触发
 - 保留原有工具调用、结果、顺序及 `previous_response_id`。普通工具结果仍按原协议校验 `call_id`。
 
 合并后在 `backend` 目录运行 `go test -v ./internal/handler -run '^(TestScheduledHeartbeatWithToolHistory|TestNormalizeCodexAutomationBootstrap.*)$' -count=1`，确认 `TestScheduledHeartbeatWithToolHistory` 实际运行并通过。
+
+## 合并上游时保留账号降智检测
+
+- 合并前按[账号降智检测实施与上游合并说明](docs/账号降智检测实施与上游合并说明.md)核对功能源码已纳入合并基线。解决冲突时保留管理员路由与审计、服务注入、检测队列启停、菜单、页面和结果原因字段。
+- 保留线上已执行的 `backend/migrations/253_wayvia_account_quality.sql` 原文件名和内容。合并后按说明验证迁移、队列心跳、手动与定时检测及结果展示。

@@ -549,6 +549,12 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/account-quality',
+    name: 'AdminAccountQuality',
+    component: () => import('@/views/admin/WayviaQualityView.vue'),
+    meta: { requiresAuth: true, requiresAdmin: true, title: '降智检测' }
+  },
+  {
     path: '/admin/wayvia-egress',
     name: 'AdminWayviaEgress',
     component: () => import('@/views/admin/WayviaEgressView.vue'),

@@ -136,6 +136,7 @@ deploy/docker-compose.override.yml
 vite.config.js
 docs/*
 !docs/账号健康检查实施说明.md
+!docs/账号降智检测实施与上游合并说明.md
 !docs/wayvia-egress/
 !docs/wayvia-egress/**
 !docs/wayvia-balance/

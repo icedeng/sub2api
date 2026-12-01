@@ -312,6 +312,7 @@ func ProvideAccountTestService(
 	service.SetSettingService(settingService)
 	service.SetPluginManager(pluginManager)
 	service.health = NewWayviaHealthService(db, accountRepo, service, rateLimit, concurrency, tokens, audit, cfg.JWT.Secret)
+	service.quality = newWayviaQualityService(db, service, concurrency, cfg.JWT.Secret)
 	openAIGatewayService.health = service.health
 	return service
 }

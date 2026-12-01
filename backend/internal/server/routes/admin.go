@@ -41,6 +41,7 @@ func RegisterAdminRoutes(
 
 		registerWayviaEgressRoutes(admin, h)
 		registerWayviaHealthRoutes(admin, h)
+		registerWayviaQualityRoutes(admin, h)
 
 		// 仪表盘
 		registerDashboardRoutes(admin, h)

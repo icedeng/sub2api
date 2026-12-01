@@ -52,6 +52,9 @@ func (s *ScheduledTestRunnerService) Start() {
 		if s.accountTestSvc != nil && s.accountTestSvc.health != nil {
 			s.accountTestSvc.health.Start()
 		}
+		if s.accountTestSvc != nil {
+			s.accountTestSvc.quality.Start()
+		}
 		loc := time.Local
 		if s.cfg != nil {
 			if parsed, err := time.LoadLocation(s.cfg.Timezone); err == nil && parsed != nil {
@@ -77,6 +80,9 @@ func (s *ScheduledTestRunnerService) Stop() {
 		return
 	}
 	s.stopOnce.Do(func() {
+		if s.accountTestSvc != nil {
+			s.accountTestSvc.quality.Stop()
+		}
 		if s.accountTestSvc != nil && s.accountTestSvc.health != nil {
 			s.accountTestSvc.health.Stop()
 		}
