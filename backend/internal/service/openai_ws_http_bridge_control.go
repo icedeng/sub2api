@@ -86,7 +86,7 @@ func openAIWSHTTPBridgeCompletedOutput(collector *openAIWSToolCallReplayCollecto
 }
 
 // 同一互斥锁串行化中断与输出，确保 accepted 后不再写旧轮次的增量或第二个终态。
-func runOpenAIWSHTTPBridgeControlledTurn(ctx context.Context, conn *coderws.Conn, reader *openAIWSClientReader, model string, write func([]byte) error, run func(context.Context, func([]byte) error) (*OpenAIForwardResult, error)) (*OpenAIForwardResult, error) {
+func runOpenAIWSHTTPBridgeControlledTurn(ctx context.Context, conn *coderws.Conn, reader *openAIWSClientReader, model string, collector *openAIWSToolCallReplayCollector, write func([]byte) error, run func(context.Context, func([]byte) error) (*OpenAIForwardResult, error)) (*OpenAIForwardResult, error) {
 	turnCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var mu sync.Mutex
@@ -94,7 +94,6 @@ func runOpenAIWSHTTPBridgeControlledTurn(ctx context.Context, conn *coderws.Conn
 	var interrupted, terminal bool
 	sequence := int64(-1)
 	createdAt := time.Now().Unix()
-	collector := &openAIWSToolCallReplayCollector{}
 	writer := func(message []byte) error {
 		mu.Lock()
 		defer mu.Unlock()

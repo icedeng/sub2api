@@ -497,6 +497,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		writeCtx, cancel := newOpenAIWSDownstreamWriteContext(ctx, hooks, s.openAIWSWriteTimeout())
 		defer cancel()
 		message = restoreCodexToolNamesFromContext(c, message)
+		message = rewriteCodexResponseMetadataModelsETag(getOpenAIGroupIDFromContext(c), message)
 		return clientConn.Write(writeCtx, coderws.MessageText, message)
 	}
 
@@ -592,6 +593,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		// is resolved again for each turn below so an in-connection model switch
 		// cannot reuse another model's upstream cache identity.
 		grokCacheSeedPayload := firstPayload.payloadRaw
+		history := openAIWSLegacyBridgeHistory{budget: &ResponsesWSBridgeHistory{}}
+		if hooks != nil && hooks.BridgeHistory != nil {
+			history.budget = hooks.BridgeHistory
+		}
+		defer history.close()
+		historyLost := false
 		var bridgeReplayInput []json.RawMessage
 		bridgeReplayInputExists := false
 		lastBridgeResponseID := ""
@@ -615,6 +622,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if boundary.Changed || currentScope != "" && lastBridgeScope != "" && currentScope != lastBridgeScope {
 				bridgeReplayInput = nil
 				bridgeReplayInputExists = false
+				historyLost = false
+				history.resize(0)
 				lastBridgeResponseID, turnState = "", ""
 				c.Request.Header.Del(openAIWSTurnStateHeader)
 				setOpenAIWSHTTPBridgeToolState(c, openAIWSHTTPBridgeToolState{})
@@ -650,8 +659,37 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					bridgeReplayInput, _ = stripOpenAIInvalidEncryptedContentFromReplayItems(bridgeReplayInput, invalidDigests)
 				}
 			}
-			bridgePayloadRaw, turnReplayInput, turnReplayInputExists, replayErr := prepareOpenAIWSHTTPBridgeContinuation(
-				currentBridgePayload.payloadRaw, lastBridgeResponseID, bridgeReplayInput, bridgeReplayInputExists,
+			coverage := AnalyzeToolCallOutputContextCoverageBytes(currentBridgePayload.payloadRaw)
+			needsReplay := currentBridgePayload.previousResponseID != "" || (coverage.HasFunctionCallOutput && !coverage.ContextCoversAllCallIDs)
+			if needsReplay && historyLost {
+				return NewResponsesWSBridgeHistoryCloseError()
+			}
+			if !needsReplay {
+				bridgeReplayInput, bridgeReplayInputExists = nil, false
+				history.resize(0)
+			}
+			cacheTurn := ResponsesWSBridgeReplayInputFits(currentBridgePayload.payloadRaw, ResponsesWSBridgeHistoryLimit)
+			if !cacheTurn {
+				history.budget.LogLimit(openAIWSLegacyBridgeHistoryPath, "connection")
+				if needsReplay {
+					return NewResponsesWSBridgeHistoryCloseError()
+				}
+			}
+			// 只为本轮新增的正文预留空间，旧历史由续轮和换号共用。
+			ownInput := func(items []json.RawMessage) ([]json.RawMessage, error) {
+				if cacheTurn {
+					cacheTurn = history.reserve(ResponsesWSBridgeReplayItemsBytes(items))
+					if cacheTurn {
+						return CloneResponsesWSBridgeReplayItems(items), nil
+					}
+					if needsReplay {
+						return nil, NewResponsesWSBridgeHistoryCloseError()
+					}
+				}
+				return items, nil
+			}
+			bridgePayloadRaw, turnReplayInput, turnReplayInputExists, replayErr := prepareOpenAIWSHTTPBridgeContinuationWithInput(
+				currentBridgePayload.payloadRaw, lastBridgeResponseID, bridgeReplayInput, bridgeReplayInputExists, ownInput,
 			)
 			if replayErr != nil {
 				var contextErr *openAIWSHTTPBridgeContextError
@@ -668,6 +706,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			bridgePayloadBytes := len(bridgePayloadRaw)
 			turnAccountFailoverInput, turnAccountFailoverInputExists := turnReplayInput, turnReplayInputExists
+			if cacheTurn && !history.resize(ResponsesWSBridgeReplayItemsBytes(turnReplayInput)) {
+				cacheTurn = false
+				if needsReplay {
+					return NewResponsesWSBridgeHistoryCloseError()
+				}
+				history.resize(0)
+			}
 			if hooks != nil && hooks.BeforeTurn != nil {
 				if err := hooks.BeforeTurn(turn); err != nil {
 					return err
@@ -686,7 +731,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					return fmt.Errorf("resolve Grok websocket cache identity: %w", err)
 				}
 			}
-			result, bridgeErr := runOpenAIWSHTTPBridgeControlledTurn(ctx, clientConn, clientReader, currentBridgePayload.originalModel, writeClientMessage,
+			collector := &openAIWSToolCallReplayCollector{
+				all:            openAIWSReplayOutput{reserve: history.reserve},
+				reserve:        history.reserve,
+				disabled:       !cacheTurn,
+				collectOnWrite: true,
+			}
+			result, bridgeErr := runOpenAIWSHTTPBridgeControlledTurn(ctx, clientConn, clientReader, currentBridgePayload.originalModel, collector, writeClientMessage,
 				func(turnCtx context.Context, writer func([]byte) error) (*OpenAIForwardResult, error) {
 					return s.proxyOpenAIWSHTTPBridgeTurn(
 						turnCtx,
@@ -701,6 +752,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						currentBridgePayload.imageInputSize,
 						grokCacheIdentity,
 						turn,
+						collector,
 						writer,
 					)
 				})
@@ -736,13 +788,26 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if result == nil {
 				return errors.New("websocket http bridge turn result is nil")
 			}
-			// 普通续轮和换号都使用完整输出历史；保存时新建切片头，禁止就地 append。
-			bridgeReplayInput = turnReplayInput
-			bridgeReplayInputExists = turnReplayInputExists
-			if result.wsReplayInputExists {
-				bridgeReplayInput = combineOpenAIWSReplayItems(bridgeReplayInput, result.wsReplayInput)
-				bridgeReplayInputExists = true
+			historyLost = !cacheTurn || collector.overflow
+			if !historyLost {
+				bridgeReplayInput, bridgeReplayInputExists = turnReplayInput, turnReplayInputExists
+				if len(result.wsReplayInput) > 0 {
+					// 拼接时新旧两个切片头同时在用；正文仍由普通续轮及换号共享。
+					historyLost = !history.reserve((len(bridgeReplayInput) + len(result.wsReplayInput)) * responsesWSBridgeHistoryItemOverhead)
+					if !historyLost {
+						bridgeReplayInput = combineOpenAIWSReplayItems(bridgeReplayInput, result.wsReplayInput)
+						bridgeReplayInputExists = true
+					}
+				}
+				if !historyLost {
+					historyLost = !history.resize(ResponsesWSBridgeReplayItemsBytes(bridgeReplayInput))
+				}
 			}
+			if historyLost {
+				bridgeReplayInput, bridgeReplayInputExists = nil, false
+				history.resize(0)
+			}
+			history.budget.LogSize(openAIWSLegacyBridgeHistoryPath)
 			if bridgeTurnState := strings.TrimSpace(result.ResponseHeaders.Get(openAIWSTurnStateHeader)); bridgeTurnState != "" {
 				// Follow-up turns on this bridge retain their own upstream state;
 				// publishing it by session hash would leak it to independent bridges.
@@ -979,7 +1044,20 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		turnStart := time.Now()
 		wroteDownstream := false
-		if err := lease.WriteJSONWithContextTimeout(ctx, json.RawMessage(payload), s.openAIWSWriteTimeout()); err != nil {
+		upstreamPayload := payload
+		if account.UsesOpenAICodexProtocol() {
+			// 与 HTTP 路径 applyCodexOAuthTransform 对齐：codex 后端只收列表形式的 input，
+			// 字符串会被以 "Input must be a list" 拒绝。只改发往原生上游 WS 的副本，
+			// 会话内保存的客户端载荷（跨轮前缀比对、http_bridge 路径）保持原样。
+			listPayload, converted, inputErr := normalizeOpenAIWSCodexStringInput(payload)
+			if inputErr != nil {
+				return nil, wrapOpenAIWSIngressTurnError("normalize_input", inputErr, false)
+			}
+			if converted {
+				upstreamPayload = listPayload
+			}
+		}
+		if err := lease.WriteJSONWithContextTimeout(ctx, json.RawMessage(upstreamPayload), s.openAIWSWriteTimeout()); err != nil {
 			return nil, wrapOpenAIWSIngressTurnError(
 				"write_upstream",
 				fmt.Errorf("write upstream websocket request: %w", err),
@@ -1199,6 +1277,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				if eventType == "error" || eventType == "response.failed" {
 					if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(clientMessage); changed {
 						clientMessage = rewritten
+					}
+					if stripped, ok := stripOpenAISafetyReviewDetailsForClient(clientMessage); ok {
+						clientMessage = stripped
 					}
 				}
 				if err := writeClientMessage(clientMessage); err != nil {

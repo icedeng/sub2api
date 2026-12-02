@@ -164,7 +164,7 @@ func TestOpenAIWSHTTPBridgeTurnPanicReturnsError(t *testing.T) {
 	defer cancel()
 	// 使用未就绪的读取结果，确保此测试只验证转发 goroutine 的异常归还。
 	reader := &openAIWSClientReader{pending: make(chan openAIWSClientReadResult)}
-	result, err := runOpenAIWSHTTPBridgeControlledTurn(ctx, nil, reader, "gpt-5", func([]byte) error { return nil },
+	result, err := runOpenAIWSHTTPBridgeControlledTurn(ctx, nil, reader, "gpt-5", &openAIWSToolCallReplayCollector{}, func([]byte) error { return nil },
 		func(context.Context, func([]byte) error) (*OpenAIForwardResult, error) { panic("test panic") })
 	require.Nil(t, result)
 	var closeErr *OpenAIWSClientCloseError

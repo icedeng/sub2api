@@ -7,30 +7,39 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 var codexSelectedPageName = regexp.MustCompile(`^codex_apps_selected_page_part_([1-9][0-9]*)_of_([1-9][0-9]*)$`)
 
-// Codex 将浏览器环境、页面快照及其他外部上下文注入为没有对应工具调用的输出。
-// 首次请求、历史重放和混合启动上下文均保留为不可信用户文本。
-func normalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
-	if !mayContainCodexCallOutputCandidate(body,
-		"browser_tabs", "codex_apps_open_page", "codex_apps_selected_page_part_",
-		"browser_info", "terminal_info", "goal_objective", "untrusted_context", "untrusted_content", "ide_context", "proposed_plan",
-	) {
-		return body, false
+// codexContextTagName is the shape of the context names Codex derives from
+// its context keys; only such names are safe to embed in a tag.
+var codexContextTagName = regexp.MustCompile(`^[A-Za-z0-9_]{1,128}$`)
+
+// mayContainCodexAgentContext is the cheap gate for agent context outputs.
+// Names are not enumerated: Codex keeps adding context tools, and any agent
+// namespace output without a call_id is injected context, not a tool result.
+// The type and namespace are JSON strings, which appear literally unless a
+// \u escape spells their letters; without either the body cannot match.
+func mayContainCodexAgentContext(body []byte) bool {
+	if !service.JSONMayEscapePlainASCII(body) &&
+		(!bytes.Contains(body, []byte("function_call_output")) || !bytes.Contains(body, []byte("agent"))) {
+		return false
 	}
-	return normalizeCodexInjectedOutputs(body, codexPageContextText)
+	return service.ResponsesInputHasAgentFunctionCallOutput(body)
 }
 
-func codexPageContextText(namespace, name, output string) (string, bool) {
-	if namespace != "agent" || !validCodexUntrustedContext(name, output) {
-		return "", false
+func normalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
+	if !mayContainCodexAgentContext(body) {
+		return body, false
 	}
-	if validCodexPageContext(name, output) {
-		output = "\n" + output + "\n"
-	}
-	return "<external_" + name + ">" + output + "</external_" + name + ">", true
+	return normalizeCodexInjectedOutputs(body, func(namespace, name, output string) (string, bool) {
+		if namespace != "agent" {
+			return "", false
+		}
+		return codexUntrustedContextText(name, output)
+	})
 }
 
 // 仅转换已识别的客户端注入项；同一请求中的真实工具调用和结果继续按原协议处理。
@@ -104,8 +113,47 @@ func normalizeCodexInjectedOutputs(body []byte, textFor func(namespace, name, ou
 	return encoded, true
 }
 
+// codexUntrustedContextText renders an agent context output as user text.
+// Known context names keep their existing tags and format checks. Any other
+// name is still context when it comes from the agent namespace, so it is
+// rendered the way Codex renders context when it does not send it as a tool
+// output: <external_{name}>. The name is client supplied, so it is only used
+// as a tag when it has the shape Codex derives names in; anything else falls
+// back to a generic tag.
+func codexUntrustedContextText(name, output string) (string, bool) {
+	if !knownCodexUntrustedContextName(name) {
+		// 完整的浏览器环境信封只能由 browser_tabs 注入。
+		if validCodexAmbientBrowserContext(output) {
+			return "", false
+		}
+		tag := "agent_context"
+		if codexContextTagName.MatchString(name) {
+			tag = name
+		}
+		return "<external_" + tag + ">" + output + "</external_" + tag + ">", true
+	}
+	if !validCodexUntrustedContext(name, output) {
+		return "", false
+	}
+	text := "<external_" + name + ">" + output + "</external_" + name + ">"
+	if validCodexPageContext(name, output) {
+		text = "<external_" + name + ">\n" + output + "\n</external_" + name + ">"
+	}
+	return text, true
+}
+
+func knownCodexUntrustedContextName(name string) bool {
+	switch name {
+	case "codex_apps_open_page", "browser_info", "browser_tabs", "terminal_info", "goal_objective", "untrusted_context", "untrusted_content", "ide_context", "proposed_plan":
+		return true
+	}
+	return codexSelectedPageName.MatchString(name)
+}
+
 func validCodexUntrustedContext(name, output string) bool {
 	switch name {
+	case "browser_tabs":
+		return validCodexAmbientBrowserContext(output) || validCodexTabList(output)
 	case "browser_info", "terminal_info", "goal_objective", "untrusted_context", "ide_context":
 		return strings.TrimSpace(output) != ""
 	case "untrusted_content":
@@ -159,6 +207,30 @@ func validCodexAmbientBrowserContext(output string) bool {
 	content := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(text, open), close))
 	header := disclaimer + "\n# In app browser:\n"
 	return strings.HasPrefix(content, header) && strings.TrimSpace(strings.TrimPrefix(content, header)) != ""
+}
+
+// 简洁标签列表可以独立出现，也可以包在 Desktop 的环境信封里。
+var codexTabLine = regexp.MustCompile(`^Tab [1-9][0-9]*( \(active\))?: \S.*$`)
+
+func validCodexTabList(output string) bool {
+	text := strings.TrimSpace(output)
+	if strings.HasPrefix(text, "{") {
+		var list struct {
+			Tabs []json.RawMessage `json:"tabs"`
+		}
+		return hasUniqueJSONMembers([]byte(text)) && json.Unmarshal([]byte(text), &list) == nil && list.Tabs != nil
+	}
+	const start = `<in-app-browser-context source="ambient-ui-state">`
+	const end = `</in-app-browser-context>`
+	if strings.HasPrefix(text, start) && strings.HasSuffix(text, end) {
+		text = strings.TrimSpace(text[len(start) : len(text)-len(end)])
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if !codexTabLine.MatchString(strings.TrimSpace(line)) {
+			return false
+		}
+	}
+	return true
 }
 
 func validCodexPageSnapshot(text string) bool {

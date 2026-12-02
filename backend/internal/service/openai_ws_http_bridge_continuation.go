@@ -25,6 +25,10 @@ func IsOpenAIWSHTTPBridgeContextError(err error) bool {
 }
 
 func prepareOpenAIWSHTTPBridgeContinuation(payload []byte, previousResponseID string, history []json.RawMessage, historyExists bool) ([]byte, []json.RawMessage, bool, error) {
+	return prepareOpenAIWSHTTPBridgeContinuationWithInput(payload, previousResponseID, history, historyExists, nil)
+}
+
+func prepareOpenAIWSHTTPBridgeContinuationWithInput(payload []byte, previousResponseID string, history []json.RawMessage, historyExists bool, ownInput func([]json.RawMessage) ([]json.RawMessage, error)) ([]byte, []json.RawMessage, bool, error) {
 	root := gjson.ParseBytes(payload)
 	if !root.IsObject() || hasDuplicateJSONObjectKeys(root) {
 		return nil, nil, false, &openAIWSHTTPBridgeContextError{code: "invalid_request", param: "input", message: "Bridge payload must be an object with unambiguous fields."}
@@ -39,6 +43,12 @@ func prepareOpenAIWSHTTPBridgeContinuation(payload []byte, previousResponseID st
 	items, exists, err := openAIWSExtractNormalizedInputSequence(payload)
 	if err != nil {
 		return nil, nil, false, err
+	}
+	if ownInput != nil {
+		items, err = ownInput(items)
+		if err != nil {
+			return nil, nil, false, err
+		}
 	}
 	for _, raw := range items {
 		item := gjson.ParseBytes(raw)
