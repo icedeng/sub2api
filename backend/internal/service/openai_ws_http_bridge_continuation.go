@@ -25,16 +25,16 @@ func IsOpenAIWSHTTPBridgeContextError(err error) bool {
 }
 
 func prepareOpenAIWSHTTPBridgeContinuation(payload []byte, previousResponseID string, history []json.RawMessage, historyExists bool) ([]byte, []json.RawMessage, bool, error) {
-	return prepareOpenAIWSHTTPBridgeContinuationWithInput(payload, previousResponseID, history, historyExists, nil)
+	return prepareOpenAIWSHTTPBridgeContinuationWithInput(payload, previousResponseID, history, historyExists, nil, "")
 }
 
-func prepareOpenAIWSHTTPBridgeContinuationWithInput(payload []byte, previousResponseID string, history []json.RawMessage, historyExists bool, ownInput func([]json.RawMessage) ([]json.RawMessage, error)) ([]byte, []json.RawMessage, bool, error) {
+func prepareOpenAIWSHTTPBridgeContinuationWithInput(payload []byte, previousResponseID string, history []json.RawMessage, historyExists bool, ownInput func([]json.RawMessage) ([]json.RawMessage, error), remoteParent string) ([]byte, []json.RawMessage, bool, error) {
 	root := gjson.ParseBytes(payload)
 	if !root.IsObject() || hasDuplicateJSONObjectKeys(root) {
 		return nil, nil, false, &openAIWSHTTPBridgeContextError{code: "invalid_request", param: "input", message: "Bridge payload must be an object with unambiguous fields."}
 	}
 	previous := strings.TrimSpace(gjson.GetBytes(payload, "previous_response_id").String())
-	if previous != "" && (previous != previousResponseID || !historyExists) {
+	if previous != "" && previous != remoteParent && (previous != previousResponseID || !historyExists || len(history) == 0) {
 		return nil, nil, false, &openAIWSHTTPBridgeContextError{
 			code: "previous_response_not_found", param: "previous_response_id",
 			message: "Previous response context is unavailable on this HTTP bridge connection; resend the full input with previous_response_id unset.",
@@ -58,6 +58,16 @@ func prepareOpenAIWSHTTPBridgeContinuationWithInput(payload []byte, previousResp
 		if id := item.Get("call_id"); id.Exists() && id.Type != gjson.String {
 			return nil, nil, false, &openAIWSHTTPBridgeContextError{code: "invalid_request", param: "input", message: "Tool call_id must be a string."}
 		}
+	}
+	if remoteParent != "" {
+		// 父响应在上游，不能据本地空历史推断缺失的工具调用 ID。
+		for _, raw := range items {
+			item := gjson.ParseBytes(raw)
+			if isCodexToolCallOutputItemType(item.Get("type").String()) && strings.TrimSpace(item.Get("call_id").String()) == "" {
+				return nil, nil, false, &openAIWSHTTPBridgeContextError{code: "tool_call_context_missing", param: "input", message: "Tool output for a stored response requires call_id."}
+			}
+		}
+		return payload, nil, false, nil
 	}
 	coverage := AnalyzeToolCallOutputContextCoverageBytes(payload)
 	needsHistory := previous != "" || (coverage.HasFunctionCallOutput && !coverage.ContextCoversAllCallIDs)
@@ -197,6 +207,21 @@ func resolveOpenAIWSHTTPBridgeToolOutputs(items, available []json.RawMessage) ([
 				continue
 			}
 			matches = append(matches, id)
+		}
+		// 旧版 Codex 把独立委派作为无命名空间的 create_thread 输出传入。
+		// 存在同名调用时仍须关联，不能把真正的工具结果当作独立输入。
+		if len(matches) == 0 && typ == "function_call_output" && item.Get("name").String() == "create_thread" &&
+			!item.Get("namespace").Exists() && !item.Get("call_id").Exists() && item.Get("output").Type == gjson.String {
+			hasCall := false
+			for _, call := range calls {
+				if call.Get("name").String() == "create_thread" {
+					hasCall = true
+					break
+				}
+			}
+			if !hasCall {
+				continue
+			}
 		}
 		if len(matches) != 1 {
 			return nil, &openAIWSHTTPBridgeContextError{
