@@ -191,6 +191,7 @@ export default {
     myAccount: 'My Account',
     lightMode: 'Light Mode',
     darkMode: 'Dark Mode',
+    rechargeBalance: 'Top Up Balance',
     collapse: 'Collapse',
     expand: 'Expand',
     logout: 'Logout',

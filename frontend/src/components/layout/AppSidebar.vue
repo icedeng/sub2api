@@ -149,6 +149,26 @@
 
     <!-- Bottom Section -->
     <div class="mt-auto border-t border-gray-100 p-3 dark:border-dark-800">
+      <!-- 充值余额 -->
+      <a
+        href="https://wzyp.cn/shop/TP11LFTL"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="sidebar-link sidebar-link-recharge mb-2 w-full"
+        :class="{ 'sidebar-link-collapsed': sidebarCollapsed }"
+        :title="sidebarCollapsed ? t('nav.rechargeBalance') : undefined"
+        @click="handleMenuItemClick('https://wzyp.cn/shop/TP11LFTL')"
+      >
+        <CreditCardIcon class="h-5 w-5 flex-shrink-0" />
+        <span
+          class="sidebar-label"
+          :class="{ 'sidebar-label-collapsed': sidebarCollapsed }"
+          :aria-hidden="sidebarCollapsed ? 'true' : 'false'"
+        >
+          {{ t('nav.rechargeBalance') }}
+        </span>
+      </a>
+
       <!-- Theme Toggle -->
       <button
         @click="toggleTheme"
@@ -1026,6 +1046,11 @@ onBeforeUnmount(() => {
   gap: 0;
   padding-left: 0.875rem;
   padding-right: 0.875rem;
+}
+
+.sidebar-link-recharge {
+  @apply bg-gradient-to-r from-primary-500 to-primary-600 text-white shadow-md shadow-primary-500/20;
+  @apply hover:from-primary-600 hover:to-primary-700 hover:text-white hover:shadow-lg hover:shadow-primary-500/30;
 }
 
 .sidebar-section-title {
