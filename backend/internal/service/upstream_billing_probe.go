@@ -736,16 +736,46 @@ func (s *UpstreamBillingProbeService) PreviewGroup(ctx context.Context, account 
 	if err != nil {
 		return nil, infraerrors.New(http.StatusBadGateway, "UPSTREAM_GROUP_PREVIEW_FAILED", "Could not read group information from the upstream")
 	}
-	var info struct {
+	body, err := upstreamBillingSingleGroup(reply.body)
+	if err != nil {
+		return nil, infraerrors.New(http.StatusBadGateway, "UPSTREAM_GROUP_PREVIEW_INVALID", "Invalid upstream billing response")
+	}
+	group := upstreamBillingGroupInfo(body)
+	return &group, nil
+}
+
+var errBillingAmbiguousGroups = errors.New("ambiguous_groups")
+
+// Wayvia 兼容 Shour 的 V2 声明。预览与探测必须取同一组，保留原始字节供文本校验。
+// 多组时无法确定实际使用的分组，不能按数组顺序或汇总倍率选择。
+func upstreamBillingSingleGroup(body []byte) ([]byte, error) {
+	type header struct {
 		Object        string `json:"object"`
 		SchemaVersion int    `json:"schema_version"`
 		BillingScope  string `json:"billing_scope"`
 	}
-	if json.Unmarshal(reply.body, &info) != nil || info.Object != "sub2api.key_billing" || info.SchemaVersion != 1 || info.BillingScope != "token" {
-		return nil, infraerrors.New(http.StatusBadGateway, "UPSTREAM_GROUP_PREVIEW_INVALID", "Invalid upstream billing response")
+	var info header
+	if json.Unmarshal(body, &info) != nil || info.Object != "sub2api.key_billing" || info.BillingScope != "token" {
+		return nil, errors.New("unexpected billing response schema")
 	}
-	group := upstreamBillingGroupInfo(reply.body)
-	return &group, nil
+	if info.SchemaVersion == 1 {
+		return body, nil
+	}
+	var envelope struct {
+		BillingMode string            `json:"billing_mode"`
+		Groups      []json.RawMessage `json:"groups"`
+	}
+	if info.SchemaVersion != 2 || json.Unmarshal(body, &envelope) != nil || envelope.BillingMode != "multi_group" || len(envelope.Groups) == 0 {
+		return nil, errors.New("invalid multi-group billing response")
+	}
+	if len(envelope.Groups) > 1 {
+		return nil, errBillingAmbiguousGroups
+	}
+	var group header
+	if json.Unmarshal(envelope.Groups[0], &group) != nil || group.Object != info.Object || group.BillingScope != info.BillingScope || group.SchemaVersion != 1 {
+		return nil, errors.New("unexpected billing group schema")
+	}
+	return envelope.Groups[0], nil
 }
 
 // Treat each optional text field independently so an invalid field cannot block rate updates.
@@ -793,7 +823,15 @@ func (s *UpstreamBillingProbeService) probeLoadedAccount(ctx context.Context, ac
 	if err != nil {
 		return s.persistProbeFailure(ctx, account, intervalMinutes, now, reply.status, err.Error(), reply.retryAfter)
 	}
-	data, err := parseUpstreamBillingProbeResponse(reply.body)
+	body, err := upstreamBillingSingleGroup(reply.body)
+	if err != nil {
+		reason := "invalid_response"
+		if errors.Is(err, errBillingAmbiguousGroups) {
+			reason = errBillingAmbiguousGroups.Error()
+		}
+		return s.persistProbeFailure(ctx, account, intervalMinutes, now, reply.status, reason, reply.retryAfter)
+	}
+	data, err := parseUpstreamBillingProbeResponse(body)
 	if err != nil {
 		return s.persistProbeFailure(ctx, account, intervalMinutes, now, reply.status, "invalid_response", reply.retryAfter)
 	}
@@ -828,7 +866,7 @@ func (s *UpstreamBillingProbeService) probeLoadedAccount(ctx context.Context, ac
 	}
 	var group BillingGroupInfo
 	if includeGroup {
-		group = upstreamBillingGroupInfo(reply.body)
+		group = upstreamBillingGroupInfo(body)
 	}
 	if err := s.updateSnapshot(ctx, account, snapshot, syncRate, group); err != nil {
 		return nil, err
